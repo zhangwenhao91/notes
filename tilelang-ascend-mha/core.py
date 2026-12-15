@@ -14,20 +14,11 @@ Shapes: Q [q_len, D], K/V [kv_len, D], O [q_len, D] (single head; batch/heads
 are the caller's job). Constraints: D == 128, q_len % 128 == 0, kv_len % 128 == 0.
 BF16 in, FP32 accumulate. No causal mask.
 
-The ``softmax_unroll`` knob selects how many query rows the SIMD softmax
-handles per loop iteration. Default is 1, and that is a MEASURED choice, not a
-style preference (950RP, see ../result.txt):
-
-  * full FlashAttention @ S=65536: unroll 1 vs 2 = 1.0000x, bitwise-identical
-    output. mad and aiv_vec both ~65%, so the kernel is limited by the
-    Cube<->Vector pipeline, not by softmax latency.
-  * pure-AIV micro kernel (micro_softmax.py): unroll=1 is FASTEST
-    (4.34 ns/row), unroll=2 is 2.11x SLOWER (9.17), unroll=4 1.76x slower
-    (7.65), all with aiv_vec >= 99.5%. Cross-lane reduce latency is therefore
-    NOT the limiter, and manual unrolling actively hurts on this part.
-
-So keep 1 unless your own measurement says otherwise. The knob is retained
-purely so the A/B can be reproduced; ab_bench.py passes it explicitly.
+The SIMD softmax handles one query row per loop iteration (no manual unroll).
+Measured on 950RP that is the fastest form: unrolling the reduce loop by 2/4
+was 2.1x/1.8x SLOWER in a pure-AIV microbenchmark with aiv_vec >= 99.5%, and
+made no difference (1.0000x) in the full kernel at S=65536. Cross-lane reduce
+latency is not the limiter on this part, so the loop stays un-unrolled.
 
 Usage:
     import tilelang
@@ -48,15 +39,13 @@ ROWS = BR // 2  # rows held per AIV: the L0C->UB dual_copy is an M-split
 VL = 64  # Ascend fp32 SIMD lane count (2048-bit register)
 
 
-def flash_attention_fwd(q_len, kv_len, head_dim=128, *, num_blocks=None, num_stages=2, softmax_unroll=1):
+def flash_attention_fwd(q_len, kv_len, head_dim=128, *, num_blocks=None, num_stages=2):
     D = head_dim
     dtype = "bfloat16"
     accum = "float32"
     scale = 1.0 / math.sqrt(head_dim)
-    UNROLL = softmax_unroll
 
     assert D == 128, "the SIMD NZ packing path is hardcoded to head_dim == 128"
-    assert UNROLL in (1, 2), "softmax_unroll is the A/B knob: 1 or 2 rows per iteration"
     assert q_len % BR == 0 and kv_len % BC == 0
 
     NUM_M_TILES = q_len // BR
@@ -87,69 +76,32 @@ def flash_attention_fwd(q_len, kv_len, head_dim=128, *, num_blocks=None, num_sta
 
             S.vsts(old_m_ub[0], S.vld(m_ub[0], "NORM"), full, "NORM_B32")  # m_old
 
-            if UNROLL == 2:
-                for r in range(0, ROWS, 2):
-                    s00 = S.vmuls(S.vld(S_ub[r, 0], "NORM"), T.float32(scale), full)
-                    s01 = S.vmuls(S.vld(S_ub[r, VL], "NORM"), T.float32(scale), full)
-                    s10 = S.vmuls(S.vld(S_ub[r + 1, 0], "NORM"), T.float32(scale), full)
-                    s11 = S.vmuls(S.vld(S_ub[r + 1, VL], "NORM"), T.float32(scale), full)
-                    S.vsts(S_ub[r, 0], s00, full, "NORM_B32")
-                    S.vsts(S_ub[r, VL], s01, full, "NORM_B32")
-                    S.vsts(S_ub[r + 1, 0], s10, full, "NORM_B32")
-                    S.vsts(S_ub[r + 1, VL], s11, full, "NORM_B32")
-                    # cross-lane max of this score sub-block
-                    m0 = S.vcmax(S.vmax(s00, s01, full), full)
-                    m1 = S.vcmax(S.vmax(s10, s11, full), full)
-                    S.vsts(m_ub[r], m0, one, "ONEPT_B32")
-                    S.vsts(m_ub[r + 1], m1, one, "ONEPT_B32")
-            else:
-                for r in range(0, ROWS, 1):
-                    s00 = S.vmuls(S.vld(S_ub[r, 0], "NORM"), T.float32(scale), full)
-                    s01 = S.vmuls(S.vld(S_ub[r, VL], "NORM"), T.float32(scale), full)
-                    S.vsts(S_ub[r, 0], s00, full, "NORM_B32")
-                    S.vsts(S_ub[r, VL], s01, full, "NORM_B32")
-                    m0 = S.vcmax(S.vmax(s00, s01, full), full)
-                    S.vsts(m_ub[r], m0, one, "ONEPT_B32")
+            for r in range(ROWS):
+                # one fp32 register = 64 lanes, so a 128-column row is two loads
+                s00 = S.vmuls(S.vld(S_ub[r, 0], "NORM"), T.float32(scale), full)
+                s01 = S.vmuls(S.vld(S_ub[r, VL], "NORM"), T.float32(scale), full)
+                S.vsts(S_ub[r, 0], s00, full, "NORM_B32")
+                S.vsts(S_ub[r, VL], s01, full, "NORM_B32")
+                # lane-wise combine of the two halves, then cross-lane max
+                m0 = S.vcmax(S.vmax(s00, s01, full), full)
+                S.vsts(m_ub[r], m0, one, "ONEPT_B32")
 
             S.mem_bar("VST_VLD")
             S.vsts(m_ub[0], S.vmax(S.vld(m_ub[0], "NORM"), S.vld(old_m_ub[0], "NORM"), full), full, "NORM_B32")  # m_new = max(m_old, blk_max)
             S.mem_bar("VST_VLD")
 
-            if UNROLL == 2:
-                for r in range(0, ROWS, 2):
-                    max0 = S.vld(m_ub[r], "BRC_B32")
-                    max1 = S.vld(m_ub[r + 1], "BRC_B32")
-                    p00, p01 = S.vld2(S_ub[r, 0], "DINTLV_B32")  # even/odd lanes
-                    p10, p11 = S.vld2(S_ub[r + 1, 0], "DINTLV_B32")
-                    e00 = S.vexpdif(p00, max0, full)  # exp(s - m_new)
-                    e10 = S.vexpdif(p10, max1, full)
-                    e01 = S.vexpdif(p01, max0, full)
-                    e11 = S.vexpdif(p11, max1, full)
-                    rs0 = S.vcadd(S.vadd(e00, e01, full), full)
-                    rs1 = S.vcadd(S.vadd(e10, e11, full), full)
-                    S.vsts(row_sum_ub[r], rs0, one, "ONEPT_B32")
-                    S.vsts(row_sum_ub[r + 1], rs1, one, "ONEPT_B32")
-                    # bf16 cast + interleave even/odd into 128-wide NZ rows via vsstb
-                    c00 = S.vcvt(e00, dtype, full, sat=False, part=0)
-                    c10 = S.vcvt(e10, dtype, full, sat=False, part=0)
-                    c01 = S.vcvt(e01, dtype, full, sat=False, part=1)
-                    c11 = S.vcvt(e11, dtype, full, sat=False, part=1)
-                    bits0 = S.vor(T.reinterpret(c00, "uint16x128"), T.reinterpret(c01, "uint16x128"), b16)
-                    bits1 = S.vor(T.reinterpret(c10, "uint16x128"), T.reinterpret(c11, "uint16x128"), b16)
-                    dst_ptr = S.vsstb(T.reinterpret(bits0, "bfloat16x128"), dst_ptr, T.int32(((ROWS + 1) << 16) | 1), b16, update=True)
-                    dst_ptr = S.vsstb(T.reinterpret(bits1, "bfloat16x128"), dst_ptr, T.int32(((ROWS + 1) << 16) | 1), b16, update=True)
-            else:
-                for r in range(0, ROWS, 1):
-                    max0 = S.vld(m_ub[r], "BRC_B32")
-                    p00, p01 = S.vld2(S_ub[r, 0], "DINTLV_B32")
-                    e00 = S.vexpdif(p00, max0, full)
-                    e01 = S.vexpdif(p01, max0, full)
-                    rs0 = S.vcadd(S.vadd(e00, e01, full), full)
-                    S.vsts(row_sum_ub[r], rs0, one, "ONEPT_B32")
-                    c00 = S.vcvt(e00, dtype, full, sat=False, part=0)
-                    c01 = S.vcvt(e01, dtype, full, sat=False, part=1)
-                    bits0 = S.vor(T.reinterpret(c00, "uint16x128"), T.reinterpret(c01, "uint16x128"), b16)
-                    dst_ptr = S.vsstb(T.reinterpret(bits0, "bfloat16x128"), dst_ptr, T.int32(((ROWS + 1) << 16) | 1), b16, update=True)
+            for r in range(ROWS):
+                max0 = S.vld(m_ub[r], "BRC_B32")  # broadcast this row's max to all lanes
+                p00, p01 = S.vld2(S_ub[r, 0], "DINTLV_B32")  # even/odd lanes
+                e00 = S.vexpdif(p00, max0, full)  # exp(s - m_new)
+                e01 = S.vexpdif(p01, max0, full)
+                rs0 = S.vcadd(S.vadd(e00, e01, full), full)  # row sum of exp
+                S.vsts(row_sum_ub[r], rs0, one, "ONEPT_B32")
+                # bf16 cast + interleave even/odd into a 128-wide NZ row via vsstb
+                c00 = S.vcvt(e00, dtype, full, sat=False, part=0)
+                c01 = S.vcvt(e01, dtype, full, sat=False, part=1)
+                bits0 = S.vor(T.reinterpret(c00, "uint16x128"), T.reinterpret(c01, "uint16x128"), b16)
+                dst_ptr = S.vsstb(T.reinterpret(bits0, "bfloat16x128"), dst_ptr, T.int32(((ROWS + 1) << 16) | 1), b16, update=True)
 
             S.mem_bar("VST_VLD")
             # alpha = exp(m_old - m_new); l = l * alpha + blk_sum
