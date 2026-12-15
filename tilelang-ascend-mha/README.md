@@ -137,7 +137,21 @@ python ab_bench.py                       # S=2048,4096,8192
 python ab_bench.py --shapes 4096 --rounds 7
 python ab_bench.py --backend event       # 换成 hardware event 计时对比
 python ab_bench.py --no-perf             # 只查正确性
+
+# 64K：persistent 风格 + 看 AIC/AIV 占比
+python ab_bench.py --shapes 65536 --num-blocks 32 --detail --rounds 5
+python ab_bench.py --shapes 65536 --num-blocks 32 --skip-ref   # 若 SDPA 在 64K 物化 S² 导致 OOM
 ```
+
+**关于 64K 的重要预期管理**：展开步长只改变 ILP（隐藏 `vcmax` 延迟），**不减少任何工作量**。所以 S 从 4K 涨到 64K，**绝对耗时差会按 S² 放大，但相对加速比理论上基本不变**——如果之前"差别不大"，64K 大概率仍然不大。64K 已用 `tilelang.lower` 验证可构建（`num_blocks=32` 时每 block 16 个 M tile，softmax 循环次数是 4K 的 16 倍），不是 shape 非法的问题。
+
+**真正该看的是 `--detail` 输出的 AIC/AIV 占比**：
+
+- `mad`（Cube 矩阵单元利用率）接近 100% → 内核是 **Cube 瓶颈**，softmax 的 ILP 改进被完全掩盖，**任何 softmax 改动端到端都测不出来**，这不是实验做错，而是硬件 ceiling。
+- `aiv_vec` 占比高、`mad` 不满 → Vector 有话语权，步长差异才可能显现。
+
+若确认是 Cube 瓶颈却仍想验证 ILP 机制本身，正确做法是**单独测 softmax 微内核**（去掉 GEMM，只保留 SIMD 的 scale + `vcmax` 归约），在那个隔离环境里步长 1 vs 2 的差异才会直接暴露。需要的话可以加一个 `micro_softmax.py` 做这件事。
+
 
 脚本会输出：
 
