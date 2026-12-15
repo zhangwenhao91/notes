@@ -1,0 +1,48 @@
+(zwh-tl-main) root@ubuntu162:/home/z30086261/notes# cd upstream-ab/
+(zwh-tl-main) root@ubuntu162:/home/z30086261/notes/upstream-ab# python ab_bench.py --no-perf
+
+===== upstream core.py, S=4096, D=128, blocks=32: stride 1 vs 2 =====
+2026-12-15 17:21:30  [TileLang:tilelang.jit.kernel:INFO] (kernel.py:142): TileLang begins to compile kernel `main` with `out_idx=-1`
+2026-12-15 17:21:32  [TileLang:tilelang.jit.kernel:INFO] (kernel.py:150): TileLang completes to compile kernel `main`
+2026-12-15 17:21:34  [TileLang:tilelang.jit.kernel:INFO] (kernel.py:142): TileLang begins to compile kernel `main` with `out_idx=-1`
+2026-12-15 17:21:37  [TileLang:tilelang.jit.kernel:INFO] (kernel.py:150): TileLang completes to compile kernel `main`
+  accuracy vs SDPA : stride=1 rel=0.2557%   stride=2 rel=0.2557%
+  s1 vs s2 outputs : bitwise identical (same math)
+(zwh-tl-main) root@ubuntu162:/home/z30086261/notes/upstream-ab# python ab_bench.py
+
+===== upstream core.py, S=4096, D=128, blocks=32: stride 1 vs 2 =====
+  accuracy vs SDPA : stride=1 rel=0.2557%   stride=2 rel=0.2557%
+  s1 vs s2 outputs : bitwise identical (same math)
+  timing us (backend=msprof, 5 ABBA rounds):
+    stride=1 : median       54.36  min       54.28   TFLOPS(med)   158.0
+    stride=2 : median       54.20  min       54.18   TFLOPS(med)   158.5
+    delta    :       +0.16 us   stride=2 speedup 1.0030x   +0.30%
+    spread   : s1 54.3..54.6 us   s2 54.2..54.3 us
+(zwh-tl-main) root@ubuntu162:/home/z30086261/notes/upstream-ab# python ab_bench.py --shapes 4096,65536 --num-blocks 32 --detail --rounds 5 --warmup 5 --repeat 10
+
+===== upstream core.py, S=4096, D=128, blocks=32: stride 1 vs 2 =====
+  accuracy vs SDPA : stride=1 rel=0.2557%   stride=2 rel=0.2557%
+  s1 vs s2 outputs : bitwise identical (same math)
+  [last round] s1 KernelProfile(55.1us, mad=79.4%, aic_mte2=83.2%, aic_mte1=56.8%, aic_fix=71.4%, aiv_vec=75.9%, aiv_mte3=44.6%, aic_cycles=1430829, aiv_cycles=2919400)
+  [last round] s2 KernelProfile(54.4us, mad=79.8%, aic_mte2=82.1%, aic_mte1=58.2%, aic_fix=72.8%, aiv_vec=77.4%, aiv_mte3=44.8%, aic_cycles=1412851, aiv_cycles=2882989)
+  timing us (backend=msprof_detail, 5 ABBA rounds):
+    stride=1 : median       54.60  min       54.42   TFLOPS(med)   157.3
+    stride=2 : median       54.42  min       54.03   TFLOPS(med)   157.8
+    delta    :       +0.18 us   stride=2 speedup 1.0033x   +0.33%
+    spread   : s1 54.4..55.1 us   s2 54.0..54.5 us
+
+===== upstream core.py, S=65536, D=128, blocks=32: stride 1 vs 2 =====
+2026-12-15 17:24:45  [TileLang:tilelang.jit.kernel:INFO] (kernel.py:142): TileLang begins to compile kernel `main` with `out_idx=-1`
+2026-12-15 17:24:48  [TileLang:tilelang.jit.kernel:INFO] (kernel.py:150): TileLang completes to compile kernel `main`
+2026-12-15 17:24:48  [TileLang:tilelang.jit.kernel:INFO] (kernel.py:142): TileLang begins to compile kernel `main` with `out_idx=-1`
+2026-12-15 17:24:51  [TileLang:tilelang.jit.kernel:INFO] (kernel.py:150): TileLang completes to compile kernel `main`
+  accuracy vs SDPA : stride=1 rel=0.3345%   stride=2 rel=0.3345%
+  s1 vs s2 outputs : bitwise identical (same math)
+  [last round] s1 KernelProfile(11749.0us, mad=93.9%, aic_mte2=90.6%, aic_mte1=69.9%, aic_fix=91.0%, aiv_vec=90.9%, aiv_mte3=54.2%, aic_cycles=306765347, aiv_cycles=613588295)
+  [last round] s2 KernelProfile(11794.1us, mad=92.8%, aic_mte2=86.7%, aic_mte1=69.6%, aic_fix=89.3%, aiv_vec=90.9%, aiv_mte3=52.7%, aic_cycles=309047677, aiv_cycles=618152471)
+  timing us (backend=msprof_detail, 5 ABBA rounds):
+    stride=1 : median    11738.78  min    11730.88   TFLOPS(med)   187.3
+    stride=2 : median    11781.93  min    11769.87   TFLOPS(med)   186.6
+    delta    :      -43.15 us   stride=2 speedup 0.9963x   -0.37%
+    spread   : s1 11730.9..11768.4 us   s2 11769.9..11794.1 us
+(zwh-tl-main) root@ubuntu162:/home/z30086261/notes/upstream-ab#
