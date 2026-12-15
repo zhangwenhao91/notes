@@ -27,10 +27,10 @@ import tilelang.ascend.language as T
 from tilelang.layout import make_ascend_compact_nz_layout
 from tilelang.ascend.language import simd as S
 
-BR = 128  # query tile rows
+BR = 128  # query tile rows (whole tile, split across the two AIVs)
 BC = 128  # kv tile rows
-ROWS = BR // 2  # SIMD fp32 rows: two GM rows share one 64-lane vector row
-VL = 64  # Ascend fp32 SIMD lane count
+ROWS = BR // 2  # rows held per AIV: the L0C->UB dual_copy is an M-split
+VL = 64  # Ascend fp32 SIMD lane count (2048-bit register)
 
 
 def flash_attention_fwd(q_len, kv_len, head_dim=128, *, num_blocks=None, num_stages=2):
@@ -71,6 +71,8 @@ def flash_attention_fwd(q_len, kv_len, head_dim=128, *, num_blocks=None, num_sta
             S.vsts(old_m_ub[0], S.vld(m_ub[0], "NORM"), full, "NORM_B32")  # m_old
 
             for r in range(0, ROWS, 2):
+                # one fp32 register = 64 lanes, so a 128-column row is two loads;
+                # the pair (r, r+1) gives 4 independent chains for ILP
                 s00 = S.vmuls(S.vld(S_ub[r, 0], "NORM"), T.float32(scale), full)
                 s01 = S.vmuls(S.vld(S_ub[r, VL], "NORM"), T.float32(scale), full)
                 s10 = S.vmuls(S.vld(S_ub[r + 1, 0], "NORM"), T.float32(scale), full)
