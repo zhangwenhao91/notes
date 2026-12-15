@@ -15,10 +15,17 @@ are the caller's job). Constraints: D == 128, q_len % 128 == 0, kv_len % 128 == 
 BF16 in, FP32 accumulate. No causal mask.
 
 The SIMD softmax handles one query row per loop iteration (no manual unroll).
-Measured on 950RP that is the fastest form: unrolling the reduce loop by 2/4
-was 2.1x/1.8x SLOWER in a pure-AIV microbenchmark with aiv_vec >= 99.5%, and
-made no difference (1.0000x) in the full kernel at S=65536. Cross-lane reduce
-latency is not the limiter on this part, so the loop stays un-unrolled.
+The stride was measured on 950RP and is a <0.5% effect whose sign depends on
+the shape -- not a real optimization lever:
+
+  * pure-AIV micro kernel: unroll=1 fastest (4.34 ns/row), unroll=2 2.11x
+    slower, unroll=4 1.76x slower, with aiv_vec >= 99.5% throughout.
+  * upstream tilelang-asc core.py, full kernel: stride 2 is +0.30% faster at
+    S=4096 but -0.37% slower at S=65536; outputs bitwise identical both ways.
+
+So the loop stays un-unrolled, but read that as "no measurable benefit to
+unrolling", NOT "unrolling is harmful" -- the micro-kernel penalty does not
+carry over to the full pipeline.
 
 Usage:
     import tilelang
