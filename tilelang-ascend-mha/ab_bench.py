@@ -1,9 +1,14 @@
 """A/B the softmax SIMD unroll (softmax_unroll=1 vs 2) on Ascend 950.
 
-core.py's softmax loop is the ONLY difference between the two kernels: 2 rows
-per iteration (default) vs 1 row. Same math, same instruction totals, same
-pipeline stages and buffer versions -- only how many independent cross-lane
-(vcmax) chains stay live per loop body changes.
+core.py's softmax loop is the ONLY difference between the two kernels: 1 row
+per iteration vs 2 rows. Same math, same instruction totals, same pipeline
+stages and buffer versions -- only how many independent cross-lane (vcmax)
+chains stay live per loop body changes.
+
+Measured outcome on 950RP (see ../result.txt): 1.0000x at S=65536 with
+bitwise-identical outputs, and the pure-AIV micro kernel shows unroll=1 is
+actually the FASTEST variant. core.py therefore defaults to softmax_unroll=1;
+this script is kept so the comparison can be re-run on other parts.
 
 Correctness first (both variants vs torch SDPA, plus u1 vs u2 output identity),
 then alternating ABBA timing rounds on the already-compiled kernels.

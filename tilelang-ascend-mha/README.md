@@ -142,7 +142,17 @@ python ab_bench.py --shapes 65536 --num-blocks 32 --detail --rounds 5
 python ab_bench.py --shapes 65536 --num-blocks 32 --skip-ref   # 若 SDPA 在 64K 物化 S² 导致 OOM
 ```
 
-**关于 64K 的重要预期管理**：展开步长只改变 ILP（隐藏 `vcmax` 延迟），**不减少任何工作量**。所以 S 从 4K 涨到 64K，**绝对耗时差会按 S² 放大，但相对加速比理论上基本不变**——如果之前"差别不大"，64K 大概率仍然不大。64K 已用 `tilelang.lower` 验证可构建（`num_blocks=32` 时每 block 16 个 M tile，softmax 循环次数是 4K 的 16 倍），不是 shape 非法的问题。
+**64K 实测确认（`result.txt`）**：`unroll=1` 16748.25 µs vs `unroll=2` 16747.96 µs，delta +0.29 µs（0.00%），输出 bitwise identical，**131.3 TFLOPS**；`mad=65.9%`、`aiv_vec=63.6%`。与上述预期一致。
+
+**一个比 unroll 重要得多的遗留问题**：上游 tilelang-asc 同算法 MHA（S=4096, D=128）报告 **320 TFLOPS**，而本简化版在 64K 只有 **131 TFLOPS（约 2.4 倍差距）**。`mad` 仅 66% 说明 Cube 远未喂饱，性能损失更可能来自简化时删掉的**调度契约**而非算法本身：
+
+- `T.SimdVF(latency=...)` 延迟提示（AutoSchedule 用它估算 SIMD 段代价，删掉会让调度失真）
+- `num_stages`：本版用 2，上游 tilelang-asc 默认 **3**
+- `unit_flag_ctrl=3`（tile-ai 版 `core_mha.py` 在 GEMM/`dual_copy` 上用于保护 L0C 就绪与复用）
+- 64K 下 `num_blocks=32` 每 block 16 个 M tile 的循环结构，也不同于上游"一 block 一 tile"
+
+**后续若要提升性能，正确方向是逐项把这三样加回来单独 A/B（配合 `--detail` 看 `mad` 是否上升），而不是继续调 softmax 展开。**
+
 
 **真正该看的是 `--detail` 输出的 AIC/AIV 占比**：
 
@@ -183,13 +193,26 @@ python micro_softmax.py --iters 4096 --repeat 30
 python micro_softmax.py --unrolls 1 2 --no-perf
 ```
 
-输出每个 unroll 的总耗时、`ns/row`（= 总耗时 ÷ (iters × 64 行)，blocks 并行）、`aiv_vec` 利用率，以及相对 unroll=1 的加速比。怎么读：
+输出每个 unroll 的总耗时、`ns/row`（= 总耗时 ÷ (iters × 64 行)，blocks 并行）、`aiv_vec` 利用率，以及相对 unroll=1 的加速比。
 
-- **unroll=2 明显更快** → 单链确实暴露了 `vcmax` 延迟，`ns/row` 的差值就近似每行被隐藏的归约延迟；这证明"原理成立，但在完整内核里被流水线掩盖了"。
-- **三者几乎相同** → AIV 是**发射宽度受限**（load/mul/store 已经占满发射槽），不是归约延迟受限；这同样能解释完整内核的 1.0000x。
-- `aiv_vec` 随 unroll 上升 → ILP 生效的直接证据；若三个变体 `aiv_vec` 都接近 100%，则归约延迟本就不构成瓶颈。
+### 实测结果（950RP，完整日志见 `../result.txt`）
 
-> 注：本机无 NPU，`ns/row` 的绝对数值需以 950RP 实测为准；不要把它当成 `vcmax` 指令的官方 cycle 数。
+| unroll | ns/row（iters=1024） | ns/row（iters=4096） | aiv_vec | 相对 u1 |
+|---|---|---|---|---|
+| **1** | **4.359** | **4.338** | 99.5–99.9% | **最快** |
+| 2 | 9.188 | 9.166 | 99.8–99.9% | **慢 2.11×** |
+| 4 | 7.671 | 7.649 | 99.7–99.9% | 慢 1.76× |
+
+三个变体输出全部 **bitwise identical**；两组 iters 的 `ns/row` 几乎完全一致，测量稳定。
+
+**结论（实测，非推测）：**
+
+1. **`vcmax` 的跨 lane 归约延迟不是瓶颈**——三个变体 `aiv_vec` 都 ≥99.5%，发射槽始终满。若归约延迟受限，unroll=1 的利用率应明显低于 unroll=2，事实相反。
+2. **在 950RP 上，softmax 循环手动展开有害**：纯 AIV 环境下 unroll=2 慢 2.11 倍、unroll=4 慢 1.76 倍。因此 `core.py` 的 `softmax_unroll` **默认已改为 1**。
+3. 完整 FlashAttention 中两版打平（1.0000x）的原因是：微内核已证明展开只会更慢、不可能更快，所以完整内核里它的负面影响被流水线掩盖——**不是"ILP 收益被掩盖"，方向不要搞反**。
+
+**未解释现象（如实记录，不下结论）**：耗时非单调，`u1(4.34) < u4(7.65) < u2(9.17)`，unroll=2 比 unroll=4 更慢。这排除了"寄存器压力/溢出"这一最直觉解释（否则 u4 应最慢）。归约单元争用、编译器对特定循环体的调度、`ONEPT` 相邻单点写冲突、指令 Cache 对齐等都有可能，但本机 `bisheng` 因 glibc `__float128` 问题无法完成设备编译，拿不到汇编/cycle 级证据，故**这些仅为假设，不作为结论**。如需定位，可对微内核做消融（去掉 `S_scaled` 写回 / 改 `ONEPT` 为整写 / 只留归约），看哪个变体让差异消失。
+
 
 
 

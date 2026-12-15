@@ -14,12 +14,20 @@ Shapes: Q [q_len, D], K/V [kv_len, D], O [q_len, D] (single head; batch/heads
 are the caller's job). Constraints: D == 128, q_len % 128 == 0, kv_len % 128 == 0.
 BF16 in, FP32 accumulate. No causal mask.
 
-The only scheduling knob left is ``softmax_unroll``: how many query rows the
-SIMD softmax handles per loop iteration. 2 (default) keeps two independent
-cross-lane reduce chains alive so the long vcmax latency overlaps with other
-work; 1 is the plain one-row-per-iteration form. Everything else -- math,
-buffer versions, pipeline depth, instruction counts -- is identical, so
-ab_bench.py measures exactly that one lever.
+The ``softmax_unroll`` knob selects how many query rows the SIMD softmax
+handles per loop iteration. Default is 1, and that is a MEASURED choice, not a
+style preference (950RP, see ../result.txt):
+
+  * full FlashAttention @ S=65536: unroll 1 vs 2 = 1.0000x, bitwise-identical
+    output. mad and aiv_vec both ~65%, so the kernel is limited by the
+    Cube<->Vector pipeline, not by softmax latency.
+  * pure-AIV micro kernel (micro_softmax.py): unroll=1 is FASTEST
+    (4.34 ns/row), unroll=2 is 2.11x SLOWER (9.17), unroll=4 1.76x slower
+    (7.65), all with aiv_vec >= 99.5%. Cross-lane reduce latency is therefore
+    NOT the limiter, and manual unrolling actively hurts on this part.
+
+So keep 1 unless your own measurement says otherwise. The knob is retained
+purely so the A/B can be reproduced; ab_bench.py passes it explicitly.
 
 Usage:
     import tilelang
@@ -40,7 +48,7 @@ ROWS = BR // 2  # rows held per AIV: the L0C->UB dual_copy is an M-split
 VL = 64  # Ascend fp32 SIMD lane count (2048-bit register)
 
 
-def flash_attention_fwd(q_len, kv_len, head_dim=128, *, num_blocks=None, num_stages=2, softmax_unroll=2):
+def flash_attention_fwd(q_len, kv_len, head_dim=128, *, num_blocks=None, num_stages=2, softmax_unroll=1):
     D = head_dim
     dtype = "bfloat16"
     accum = "float32"

@@ -145,10 +145,12 @@ def main():
             )
         print(
             "\nnote: ns/row is wall time divided by (iters * 64 rows); blocks run in parallel.\n"
-            "If unroll=2 is faster, the delta approximates the vcmax latency that a single\n"
-            "chain exposes per row. If all unrolls are equal, the AIV is issue-limited\n"
-            "(loads/muls/stores), not reduce-latency-limited -- which would also explain\n"
-            "why the full kernel A/B showed 1.0000x."
+            "Measured on 950RP: unroll=1 is FASTEST (4.34 ns/row), unroll=2 ~2.1x slower,\n"
+            "unroll=4 ~1.8x slower, all with aiv_vec >= 99.5%. Cross-lane reduce latency is\n"
+            "therefore NOT the limiter here, and manual unrolling hurts -- which is also why\n"
+            "the full FlashAttention A/B at S=65536 came out 1.0000x (see ../result.txt).\n"
+            "The reason unroll=2 is slower than unroll=4 (non-monotonic) is NOT explained by\n"
+            "register pressure and remains unverified without device assembly."
         )
 
 
