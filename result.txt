@@ -1,16 +1,51 @@
-(zwh-tl-main) root@ubuntu162:/home/z30086261/notes/tilelang-ascend-mha# python ab_bench.py --shapes 65536 --num-blocks 32 --detail --rounds 5 --warmup 5 --repeat 10
+(zwh-tl-main) root@ubuntu162:/home/z30086261/notes/tilelang-ascend-mha# python micro_softmax.py
+2026-12-15 16:35:32  [TileLang:tilelang.jit.kernel:INFO] (kernel.py:142): TileLang begins to compile kernel `main` with `out_idx=-1`
+2026-12-15 16:35:34  [TileLang:tilelang.jit.kernel:INFO] (kernel.py:150): TileLang completes to compile kernel `main`
+unroll=1: correctness bitwise identical
+               285.65 us total     4.359 ns/row   aiv_vec=99.5%
+2026-12-15 16:35:35  [TileLang:tilelang.jit.kernel:INFO] (kernel.py:142): TileLang begins to compile kernel `main` with `out_idx=-1`
+2026-12-15 16:35:37  [TileLang:tilelang.jit.kernel:INFO] (kernel.py:150): TileLang completes to compile kernel `main`
+unroll=2: correctness bitwise identical
+               602.18 us total     9.188 ns/row   aiv_vec=99.8%
+2026-12-15 16:35:38  [TileLang:tilelang.jit.kernel:INFO] (kernel.py:142): TileLang begins to compile kernel `main` with `out_idx=-1`
+2026-12-15 16:35:40  [TileLang:tilelang.jit.kernel:INFO] (kernel.py:150): TileLang completes to compile kernel `main`
+unroll=4: correctness bitwise identical
+               502.74 us total     7.671 ns/row   aiv_vec=99.7%
 
-===== S=65536, D=128, blocks=32: softmax_unroll 1 vs 2 =====
-2026-12-15 16:16:52  [TileLang:tilelang.jit.kernel:INFO] (kernel.py:142): TileLang begins to compile kernel `main` with `out_idx=-1`
-2026-12-15 16:16:55  [TileLang:tilelang.jit.kernel:INFO] (kernel.py:150): TileLang completes to compile kernel `main`
-2026-12-15 16:16:57  [TileLang:tilelang.jit.kernel:INFO] (kernel.py:142): TileLang begins to compile kernel `main` with `out_idx=-1`
-2026-12-15 16:17:00  [TileLang:tilelang.jit.kernel:INFO] (kernel.py:150): TileLang completes to compile kernel `main`
-  accuracy vs SDPA : unroll=1 rel=0.3345%   unroll=2 rel=0.3345%
-  u1 vs u2 outputs : bitwise identical (same math)
-  [last round] u1 KernelProfile(16748.1us, mad=65.9%, aic_mte2=51.6%, aic_mte1=42.9%, aic_fix=33.5%, aiv_vec=63.6%, aiv_mte3=23.2%, aic_cycles=442989802, aiv_cycles=886035527)
-  [last round] u2 KernelProfile(16748.8us, mad=66.0%, aic_mte2=52.1%, aic_mte1=42.8%, aic_fix=33.5%, aiv_vec=63.6%, aiv_mte3=23.3%, aic_cycles=442472906, aiv_cycles=885001710)
-  timing us (backend=msprof_detail, 5 ABBA rounds):
-    unroll=1 : median    16748.25  min    16748.05   TFLOPS(med)   131.3
-    unroll=2 : median    16747.96  min    16747.32   TFLOPS(med)   131.3
-    delta    :       +0.29 us   unroll=2 speedup 1.0000x   +0.00%
-    spread   : u1 16748.1..16748.4 us   u2 16747.3..16748.8 us
+--- unroll scaling (baseline = unroll 1) ---
+  unroll=1: 1.000x     4.359 ns/row   delta_vs_u1  +0.000 ns/row
+  unroll=2: 0.474x     9.188 ns/row   delta_vs_u1  +4.830 ns/row
+  unroll=4: 0.568x     7.671 ns/row   delta_vs_u1  +3.313 ns/row
+
+note: ns/row is wall time divided by (iters * 64 rows); blocks run in parallel.
+If unroll=2 is faster, the delta approximates the vcmax latency that a single
+chain exposes per row. If all unrolls are equal, the AIV is issue-limited
+(loads/muls/stores), not reduce-latency-limited -- which would also explain
+why the full kernel A/B showed 1.0000x.
+(zwh-tl-main) root@ubuntu162:/home/z30086261/notes/tilelang-ascend-mha# python micro_softmax.py --iters 4096 --repeat 30
+2026-12-15 16:36:41  [TileLang:tilelang.jit.kernel:INFO] (kernel.py:142): TileLang begins to compile kernel `main` with `out_idx=-1`
+2026-12-15 16:36:43  [TileLang:tilelang.jit.kernel:INFO] (kernel.py:150): TileLang completes to compile kernel `main`
+unroll=1: correctness bitwise identical
+              1137.26 us total     4.338 ns/row   aiv_vec=99.9%
+2026-12-15 16:36:44  [TileLang:tilelang.jit.kernel:INFO] (kernel.py:142): TileLang begins to compile kernel `main` with `out_idx=-1`
+2026-12-15 16:36:46  [TileLang:tilelang.jit.kernel:INFO] (kernel.py:150): TileLang completes to compile kernel `main`
+unroll=2: correctness bitwise identical
+              2402.72 us total     9.166 ns/row   aiv_vec=99.9%
+2026-12-15 16:36:47  [TileLang:tilelang.jit.kernel:INFO] (kernel.py:142): TileLang begins to compile kernel `main` with `out_idx=-1`
+2026-12-15 16:36:49  [TileLang:tilelang.jit.kernel:INFO] (kernel.py:150): TileLang completes to compile kernel `main`
+unroll=4: correctness bitwise identical
+              2005.02 us total     7.649 ns/row   aiv_vec=99.9%
+
+--- unroll scaling (baseline = unroll 1) ---
+  unroll=1: 1.000x     4.338 ns/row   delta_vs_u1  +0.000 ns/row
+  unroll=2: 0.473x     9.166 ns/row   delta_vs_u1  +4.827 ns/row
+  unroll=4: 0.567x     7.649 ns/row   delta_vs_u1  +3.310 ns/row
+
+note: ns/row is wall time divided by (iters * 64 rows); blocks run in parallel.
+If unroll=2 is faster, the delta approximates the vcmax latency that a single
+chain exposes per row. If all unrolls are equal, the AIV is issue-limited
+(loads/muls/stores), not reduce-latency-limited -- which would also explain
+why the full kernel A/B showed 1.0000x.
+(zwh-tl-main) root@ubuntu162:/home/z30086261/notes/tilelang-ascend-mha# python micro_softmax.py --unrolls 1 2 --no-perf
+unroll=1: correctness bitwise identical
+unroll=2: correctness bitwise identical
