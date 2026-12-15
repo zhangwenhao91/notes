@@ -1,12 +1,11 @@
 # 最简单的 TileLang DSL MHA 示例（Ascend 950 / 950RP）
 
-本目录有三个文件，均由浅入深：
-
 | 文件 | 内容 | 引擎 |
 |---|---|---|
 | `mha.py` | 最简 naive MHA：单 `@T.prim_func`，纯 SIMT + UB，scores 全量物化 | Vector (SIMT) |
 | `core.py` | FlashAttention 前向内核骨架：Cube GEMM + SIMD online-softmax + NZ 打包（含 `softmax_unroll` 展开开关） | Cube + Vector (SIMD) |
 | `ab_bench.py` | `softmax_unroll` 1 vs 2 的正确性 + ABBA 实测脚本 | — |
+| `micro_softmax.py` | 纯 AIV 微内核：摘掉 GEMM，只测 `scale + vcmax` 归约链的 ILP | Vector (SIMD) |
 
 ## mha.py
 
@@ -151,6 +150,47 @@ python ab_bench.py --shapes 65536 --num-blocks 32 --skip-ref   # 若 SDPA 在 64
 - `aiv_vec` 占比高、`mad` 不满 → Vector 有话语权，步长差异才可能显现。
 
 若确认是 Cube 瓶颈却仍想验证 ILP 机制本身，正确做法是**单独测 softmax 微内核**（去掉 GEMM，只保留 SIMD 的 scale + `vcmax` 归约），在那个隔离环境里步长 1 vs 2 的差异才会直接暴露。需要的话可以加一个 `micro_softmax.py` 做这件事。
+
+## micro_softmax.py —— 纯 AIV 微内核，量化 vcmax 延迟
+
+### 实测结论（来自 950RP，见仓库根目录 `result.txt`）
+
+64K FlashAttention 上 `softmax_unroll` 1 vs 2 的结果是 **1.0000x（+0.29 µs，0.00%）**，且两版输出 **bitwise identical**。`--detail` 显示 `mad=65.9%`、`aiv_vec=63.6%`——**Cube 和 Vector 都只有约 65% 利用率，谁都没打满**，说明瓶颈在 Cube↔Vector 之间的数据依赖与同步，AIV 的空闲是在等数据/等 flag，不是在等 `vcmax` 算完。在 AIV 内部加 ILP 因此改变不了端到端时间。
+
+`micro_softmax.py` 用来把这件事隔离验证：**摘掉全部 Cube GEMM**，只保留 softmax 的 `scale → vcmax` 归约链，让 `vcmax` 的延迟无处可藏。
+
+### 微内核设计（为什么这样设计）
+
+- **不含 `T.dual_copy`**（它需要 Cube 侧工作，纯 Vector 内核不能用），GM↔UB 一律 `T.copy`，对齐官方 `example_vecadd.py` 的纯 Vector 写法
+- **S_ub 只从 GM 加载一次、之后不再修改**，重复 `iters` 次归约——避免 GM 带宽成为新瓶颈，同时每次迭代数值相同、结果可校验
+- scaled 值写回**独立的 `S_scaled`**（与真实内核相同的 store 压力，但不污染输入）
+- 用 `row_max` 宏内联展开代替手写 `s00/s01/s10/s11`（`T.macro` 是卫生宏，自动把 `lo/hi` 重命名为 `lo_1/hi_1`，不会重复定义），保证 unroll 1/2/4 共用同一份指令模板、严格单变量
+- 正确性用 `torch.amax` 校验（fp32 精确 max，应当 **bitwise 一致**）
+
+已用 `tilelang.lower` 验证三个变体（`mmad=0` 证明无 Cube 工作）：
+
+| unroll | 外层 iters × 内层行循环 | 每轮 vcmax | 动态归约总量 |
+|---|---|---|---|
+| 1 | N × 64 | 1 | 64N |
+| 2 | N × 32 | 2 | 64N |
+| 4 | N × 16 | 4 | 64N |
+
+### 运行与解读
+
+```bash
+python micro_softmax.py                      # unroll 1/2/4，iters=1024，blocks=32
+python micro_softmax.py --iters 4096 --repeat 30
+python micro_softmax.py --unrolls 1 2 --no-perf
+```
+
+输出每个 unroll 的总耗时、`ns/row`（= 总耗时 ÷ (iters × 64 行)，blocks 并行）、`aiv_vec` 利用率，以及相对 unroll=1 的加速比。怎么读：
+
+- **unroll=2 明显更快** → 单链确实暴露了 `vcmax` 延迟，`ns/row` 的差值就近似每行被隐藏的归约延迟；这证明"原理成立，但在完整内核里被流水线掩盖了"。
+- **三者几乎相同** → AIV 是**发射宽度受限**（load/mul/store 已经占满发射槽），不是归约延迟受限；这同样能解释完整内核的 1.0000x。
+- `aiv_vec` 随 unroll 上升 → ILP 生效的直接证据；若三个变体 `aiv_vec` 都接近 100%，则归约延迟本就不构成瓶颈。
+
+> 注：本机无 NPU，`ns/row` 的绝对数值需以 950RP 实测为准；不要把它当成 `vcmax` 指令的官方 cycle 数。
+
 
 
 脚本会输出：
