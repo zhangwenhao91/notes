@@ -1,38 +1,6 @@
-"""Minimal TileLang MHA forward kernel for Huawei Ascend 950 (950RP, dav-3510).
-
-    O = softmax(Q @ K^T / sqrt(D)) @ V
-
-Fixed shape B=1, H=2, S=64, D=64.  Q/K/V are bfloat16; all math and the
-output O are float32.  The four tensors are 1-D row-major flattening of
-[B*H, S, D], i.e. length B*H*S*D.
-
-Design goals: pure TileLang DSL, readable, one @T.prim_func, SIMT on the
-Unified Buffer only -- no C++, no AscendC intrinsics, no Cube/L1/L0 tiling,
-no pipelines, no online softmax.  All scores are materialized, so this is
-NOT FlashAttention and is not meant to be fast.  The idioms follow the
-official Ascend examples (examples/ascend/example_vecadd.py,
-example_rmsnorm.py).
-
-Per block (= one (batch, head) pair) we run 64 SIMT threads and let thread
-`i` own query row `i` end to end:
-
-    scores[i, j]  = sum_d Q[i, d] * K[j, d] * scale     (UB scratch p_ub)
-    probs[i, j]   = exp(scores[i, j] - max_j scores) / sum
-    O[i, d]       = sum_j probs[i, j] * V[j, d]
-
-Row-local scalars (row_max, row_sum, acc) keep every reduction race-free;
-the compiler still inserts asc_syncthreads() around the UB phases, and with
-threads == seq_len no thread diverges around them.
-"""
-
 import math
-
 import torch
-
-try:
-    import torch_npu  # noqa: F401  # registers the "npu" device in PyTorch
-except ImportError:  # allow importing this file on machines without an NPU stack
-    pass
+import torch_npu
 
 import tilelang
 import tilelang.ascend.language as T
@@ -40,7 +8,7 @@ import tilelang.ascend.language as T
 B, H, S, D = 1, 2, 64, 64
 
 
-def build_mha(batch=B, heads=H, seq_len=S, head_dim=D):
+def mha(batch=B, heads=H, seq_len=S, head_dim=D):
     assert batch * heads <= 32, "one block per (batch, head); 950 has 32 vector cores"
     scale = 1.0 / math.sqrt(head_dim)
     tokens = seq_len * head_dim  # elements of one (batch, head) slice
@@ -116,7 +84,7 @@ def main():
     v = torch.randn(n, device="npu", dtype=torch.bfloat16)
 
     print(f"Compiling TileLang MHA (B={B}, H={H}, S={S}, D={D}) ...")
-    kernel = tilelang.compile(build_mha(), target="ascend", out_idx=-1)
+    kernel = tilelang.compile(mha(), target="ascend", out_idx=-1)
 
     o = kernel(q, k, v)
     torch.npu.synchronize()
