@@ -78,7 +78,7 @@ def flash_attention_fwd(q_len, kv_len, head_dim=128, *, num_blocks=None, num_sta
         with T.SimdVF():
             mask_all = S.pset(32, "PAT_ALL")  # all 64 fp32 lanes
             mask_one = S.pset(32, "PAT_VL1")  # lane 0 only (scalar store)
-            mask_b16 = S.pset(16, "PAT_VL128")  # all 128 bf16 lanes
+            mask_b16 = S.pset(16, "PAT_ALL")  # all 128 bf16 lanes (for 16-bit elems PAT_ALL == PAT_VL128)
             dst_ptr = S.make_ubuf_ptr(T.access_ptr(P_nz_ub[0, 0], "w", ROWS + 1, BC), dtype)
 
             # save the running max of the previous KV tile (m_old), as a 64-lane
