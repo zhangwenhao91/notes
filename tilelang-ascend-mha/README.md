@@ -1,5 +1,14 @@
 # 最简单的 TileLang DSL MHA 示例（Ascend 950 / 950RP）
 
+本目录有两个内核，均由浅入深：
+
+| 文件 | 内容 | 引擎 |
+|---|---|---|
+| `mha.py` | 最简 naive MHA：单 `@T.prim_func`，纯 SIMT + UB，scores 全量物化 | Vector (SIMT) |
+| `core.py` | FlashAttention 前向内核骨架：Cube GEMM + SIMD online-softmax + NZ 打包 | Cube + Vector (SIMD) |
+
+## mha.py
+
 一个单文件的 TileLang 非 causal Multi-Head Attention 前向内核：
 
 ```text
@@ -66,8 +75,46 @@ max abs diff = 1.xxe-06, output shape = (1, 2, 64, 64), dtype = torch.float32
 
 编译器会自动插入 GM→UB→Vector→GM 的流水线同步（`asc_sync_notify/wait`）和线程屏障（`asc_syncthreads`）。
 
+## core.py —— 从 tilelang-asc FlashAttention 简化出的最小内核
+
+来源：[yangsichan/tilelang-asc `examples/ascend/flash_attention/core.py`](https://github.com/yangsichan/tilelang-asc/blob/main/examples/ascend/flash_attention/core.py)。
+保留完整算法骨架，删掉与理解无关的分支：
+
+**保留（核心）**
+
+- 两个 Cube GEMM：`T.gemm(Q, Kᵀ) -> S`、`T.gemm(P, V) -> O_partial`（L1/L0A/L0B/L0C，NT 布局约定）
+- `T.SimdVF` 手写 online-softmax：行 max 归约 → `expdif` 指数 → 行和归约 → `alpha = exp(m_old - m_new)` rescale（`O = O*alpha + O_partial`）→ 最后除以 `l` 归一化
+- 概率直接以 **NZ 紧凑布局** 写入 UB（`make_ascend_compact_nz_layout` + `vsstb` 打包 bf16），第二个 GEMM 免 ND→NZ 转换
+- KV tile 流水：`T.Pipelined(..., num_stages=2)` + `T.annotate_buffer_versions` 多缓冲
+
+**删除（简化点）**
+
+- `manual_schedule` 的 `T.Stage` 手工流水线整条路径
+- LSE 输出（`return_lse` 与重复的 `main_with_lse` prim_func）
+- BF16/FP16 输出 cast 路径（`finalize_cast` / `T.view` 字节别名），固定 FP32 输出
+- `FwdTiling` 可配置 dataclass、`max_relative_error` 工具函数
+- 全部 `latency=...` 性能提示（仅保留 `num_stages` 一个参数）
+- 参数固定：`BR = BC = 128`、`D = 128`、单头 `[q_len, D]`（batch/head 由调用方 reshape）
+
+用法（环境要求同上）：
+
+```bash
+python core.py   # S=256, D=128，自动与 torch.nn.functional.scaled_dot_product_attention 比对
+```
+
+或在代码中调用：
+
+```python
+from core import flash_attention_fwd
+kernel = tilelang.compile(flash_attention_fwd(q_len, kv_len), target="ascend", out_idx=-1)
+o = kernel(q, k, v)  # bf16 [S,128] → fp32 [S,128]
+```
+
+注意：每 block 处理 128 行 query，要求 `q_len % 128 == 0`、`kv_len % 128 == 0`；`num_blocks` 默认等于 M tile 数（950 每 die 32 个 vector core，超出时可显式传参）。
+
 ## 验证状态（重要）
 
-- ✅ 已在 TileLang main（Ascend 后端）通过 `tilelang.lower(func, target="ascend")` 验证前端：PrimFunc 构建、布局推断、SIMT lowering 均通过，并人工审查了生成的 AscendC（`__launch_bounds__(64)`、无分支屏障、BF16→FP32 转换、`expf` 正确出现）。
+- ✅ `mha.py` 已在 TileLang main（Ascend 后端）通过 `tilelang.lower(func, target="ascend")` 验证前端，并人工审查生成的 AscendC（`__launch_bounds__(64)`、无分支屏障、BF16→FP32、`expf` 正确出现）。
+- ✅ `core.py` 同样通过 `tilelang.lower`：生成 `__mix__(1, 2)` 单 kernel（1 Cube + 2 Vector），5 段 `__simd_vf__` 内联函数（init/clear/softmax/accumulate/finalize）、`mmad` GEMM 与 `vsstb` NZ 打包均出现，`asc_sync_notify/wait` 覆盖 MTE1/MTE2/M/FIX pipe 的流水同步。
 - ❌ **未在 950RP 上做设备端编译/运行**：准备该示例的开发机没有 NPU；本机 `bisheng` 工具链与主机 glibc 头文件（`bits/floatn.h` 的 `__float128`）不兼容，导致连官方 `example_vecadd.py` 示例也无法走完设备编译，该报错与内核代码无关，请忽略。
 - 若在你的 950RP 机器上运行报 DSL API 不匹配（TileLang 版本差异），请对照 [官方 Ascend flash_attention 示例](https://github.com/tile-ai/tilelang/tree/main/examples/ascend/flash_attention) 微调；追求性能请直接使用官方的 Cube+Vector FlashAttention 实现。
