@@ -1,11 +1,12 @@
 # 最简单的 TileLang DSL MHA 示例（Ascend 950 / 950RP）
 
-本目录有两个内核，均由浅入深：
+本目录有三个文件，均由浅入深：
 
 | 文件 | 内容 | 引擎 |
 |---|---|---|
 | `mha.py` | 最简 naive MHA：单 `@T.prim_func`，纯 SIMT + UB，scores 全量物化 | Vector (SIMT) |
-| `core.py` | FlashAttention 前向内核骨架：Cube GEMM + SIMD online-softmax + NZ 打包 | Cube + Vector (SIMD) |
+| `core.py` | FlashAttention 前向内核骨架：Cube GEMM + SIMD online-softmax + NZ 打包（含 `softmax_unroll` 展开开关） | Cube + Vector (SIMD) |
+| `ab_bench.py` | `softmax_unroll` 1 vs 2 的正确性 + ABBA 实测脚本 | — |
 
 ## mha.py
 
@@ -111,6 +112,40 @@ o = kernel(q, k, v)  # bf16 [S,128] → fp32 [S,128]
 ```
 
 注意：每 block 处理 128 行 query，要求 `q_len % 128 == 0`、`kv_len % 128 == 0`；`num_blocks` 默认等于 M tile 数（950 每 die 32 个 vector core，超出时可显式传参）。
+
+## ab_bench.py —— 实测 softmax 展开步长的性能差
+
+`core.py` 里 `flash_attention_fwd(..., softmax_unroll=2)` 是**唯一**的可比变量：softmax 的 SIMD 循环每轮处理 2 行（默认）还是 1 行。其余全部相同——数学、pipeline 深度、buffer 版本数、指令总数。
+
+已在本机用 `tilelang.lower` 核对两个变体的生成码（**静态条数不同，动态执行条数完全一致**）：
+
+| 指令 | u=1（循环 64 次） | u=2（循环 32 次） | 动态总量 |
+|---|---|---|---|
+| `vcmax`（跨 lane 归约） | 每轮 1 | 每轮 2 | 64 vs 64 |
+| `vmuls` | 每轮 2 | 每轮 4 | 128 vs 128 |
+| `vexpdif` | 每轮 2（+1 次 alpha） | 每轮 4（+1 次 alpha） | 129 vs 129 |
+| `vsstb`（NZ 打包） | 每轮 1 | 每轮 2 | 64 vs 64 |
+| `__simd_vf__` / `mmad` | 5 / 2 | 5 / 2 | 同构 |
+
+所以差异只可能来自"同一基本块里有几条独立的长延迟归约链"（ILP），不是工作量。
+
+在 950RP 上跑（默认 `msprof` 后端，只取设备内核时间；5 轮 ABBA 交替以抵消漂移）：
+
+```bash
+cd notes/tilelang-ascend-mha
+python ab_bench.py                       # S=2048,4096,8192
+python ab_bench.py --shapes 4096 --rounds 7
+python ab_bench.py --backend event       # 换成 hardware event 计时对比
+python ab_bench.py --no-perf             # 只查正确性
+```
+
+脚本会输出：
+
+1. 两个变体各自对 `torch.nn.functional.scaled_dot_product_attention` 的最大相对误差；
+2. **u1 与 u2 输出是否 bitwise 相同**（应当相同，用来证明改动没影响数学）；
+3. 每 shape 的 med/min 微秒、TFLOPS，以及 `unroll=2` 相对 `unroll=1` 的加速比与波动范围。
+
+> 注意：`vcmax` 的实际延迟取决于硬件，本机无 NPU 无法估；步长 4 也能 lower，可自行加 `UNROLL == 4` 分支再测（预期收益递减、寄存器压力上升）。
 
 ## 验证状态（重要）
 
