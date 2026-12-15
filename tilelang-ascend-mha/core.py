@@ -62,52 +62,57 @@ def flash_attention_fwd(q_len, kv_len, head_dim=128, *, num_blocks=None, num_sta
         T.copy(Q_shared[0:BR, 0:D], qk_a_l0)
         T.copy(K_shared[0:BC, 0:D], qk_b_l0)
         T.gemm(qk_a_l0, qk_b_l0, qk_acc_l0c, transpose_B=True, clear_accum=True)
-        T.dual_copy(qk_acc_l0c, S_ub[0:ROWS, 0:BC])  # L0C -> UB (row pairs)
+        T.dual_copy(qk_acc_l0c, S_ub[0:ROWS, 0:BC])  # L0C -> UB, M-split: 64 of the 128 rows per AIV
 
     @T.macro
     def softmax(S_ub, P_nz_ub, m_ub, l_ub, alpha_ub, old_m_ub, row_sum_ub):
         # S (fp32, scaled) -> row max / exp / row sum; probabilities written
         # straight into P_nz_ub in compact NZ layout for the PV GEMM.
         with T.SimdVF():
-            full = S.pset(32, "PAT_ALL")
-            one = S.pset(32, "PAT_VL1")
-            b16 = S.pset(16, "PAT_VL128")
+            mask_all = S.pset(32, "PAT_ALL")  # all 64 fp32 lanes
+            mask_one = S.pset(32, "PAT_VL1")  # lane 0 only (scalar store)
+            mask_b16 = S.pset(16, "PAT_VL128")  # all 128 bf16 lanes
             dst_ptr = S.make_ubuf_ptr(T.access_ptr(P_nz_ub[0, 0], "w", ROWS + 1, BC), dtype)
 
-            S.vsts(old_m_ub[0], S.vld(m_ub[0], "NORM"), full, "NORM_B32")  # m_old
+            # save the running max of the previous KV tile (m_old), as a 64-lane
+            # vector whose lane i is row i's max
+            S.vsts(old_m_ub[0], S.vld(m_ub[0], "NORM"), mask_all, "NORM_B32")
 
+            # ---- pass 1: scale each row and reduce its max into m_ub[r] ----
             for r in range(ROWS):
                 # one fp32 register = 64 lanes, so a 128-column row is two loads
-                s00 = S.vmuls(S.vld(S_ub[r, 0], "NORM"), T.float32(scale), full)
-                s01 = S.vmuls(S.vld(S_ub[r, VL], "NORM"), T.float32(scale), full)
-                S.vsts(S_ub[r, 0], s00, full, "NORM_B32")
-                S.vsts(S_ub[r, VL], s01, full, "NORM_B32")
-                # lane-wise combine of the two halves, then cross-lane max
-                m0 = S.vcmax(S.vmax(s00, s01, full), full)
-                S.vsts(m_ub[r], m0, one, "ONEPT_B32")
+                s_lo = S.vmuls(S.vld(S_ub[r, 0], "NORM"), T.float32(scale), mask_all)  # cols 0..63
+                s_hi = S.vmuls(S.vld(S_ub[r, VL], "NORM"), T.float32(scale), mask_all)  # cols 64..127
+                S.vsts(S_ub[r, 0], s_lo, mask_all, "NORM_B32")  # write scaled scores back for pass 2
+                S.vsts(S_ub[r, VL], s_hi, mask_all, "NORM_B32")
+                # lane-wise combine of the two halves, then cross-lane max -> one scalar
+                row_max = S.vcmax(S.vmax(s_lo, s_hi, mask_all), mask_all)
+                S.vsts(m_ub[r], row_max, mask_one, "ONEPT_B32")
 
+            # merge this tile's per-row maxima with the running max: m_new = max(m_old, blk_max)
             S.mem_bar("VST_VLD")
-            S.vsts(m_ub[0], S.vmax(S.vld(m_ub[0], "NORM"), S.vld(old_m_ub[0], "NORM"), full), full, "NORM_B32")  # m_new = max(m_old, blk_max)
+            S.vsts(m_ub[0], S.vmax(S.vld(m_ub[0], "NORM"), S.vld(old_m_ub[0], "NORM"), mask_all), mask_all, "NORM_B32")
             S.mem_bar("VST_VLD")
 
+            # ---- pass 2: exp(s - m_new), row sum, and NZ-pack the probabilities ----
             for r in range(ROWS):
-                max0 = S.vld(m_ub[r], "BRC_B32")  # broadcast this row's max to all lanes
-                p00, p01 = S.vld2(S_ub[r, 0], "DINTLV_B32")  # even/odd lanes
-                e00 = S.vexpdif(p00, max0, full)  # exp(s - m_new)
-                e01 = S.vexpdif(p01, max0, full)
-                rs0 = S.vcadd(S.vadd(e00, e01, full), full)  # row sum of exp
-                S.vsts(row_sum_ub[r], rs0, one, "ONEPT_B32")
-                # bf16 cast + interleave even/odd into a 128-wide NZ row via vsstb
-                c00 = S.vcvt(e00, dtype, full, sat=False, part=0)
-                c01 = S.vcvt(e01, dtype, full, sat=False, part=1)
-                bits0 = S.vor(T.reinterpret(c00, "uint16x128"), T.reinterpret(c01, "uint16x128"), b16)
-                dst_ptr = S.vsstb(T.reinterpret(bits0, "bfloat16x128"), dst_ptr, T.int32(((ROWS + 1) << 16) | 1), b16, update=True)
+                row_max = S.vld(m_ub[r], "BRC_B32")  # broadcast this row's max to all lanes
+                p_even, p_odd = S.vld2(S_ub[r, 0], "DINTLV_B32")  # deinterleave into even/odd columns
+                e_even = S.vexpdif(p_even, row_max, mask_all)  # exp(s - m_new)
+                e_odd = S.vexpdif(p_odd, row_max, mask_all)
+                row_sum = S.vcadd(S.vadd(e_even, e_odd, mask_all), mask_all)
+                S.vsts(row_sum_ub[r], row_sum, mask_one, "ONEPT_B32")
+                # bf16 cast, then interleave even/odd back into a 128-wide NZ row
+                c_even = S.vcvt(e_even, dtype, mask_all, sat=False, part=0)
+                c_odd = S.vcvt(e_odd, dtype, mask_all, sat=False, part=1)
+                bits = S.vor(T.reinterpret(c_even, "uint16x128"), T.reinterpret(c_odd, "uint16x128"), mask_b16)
+                dst_ptr = S.vsstb(T.reinterpret(bits, "bfloat16x128"), dst_ptr, T.int32(((ROWS + 1) << 16) | 1), mask_b16, update=True)
 
             S.mem_bar("VST_VLD")
-            # alpha = exp(m_old - m_new); l = l * alpha + blk_sum
-            alpha = S.vexpdif(S.vld(old_m_ub[0], "NORM"), S.vld(m_ub[0], "NORM"), full)
-            S.vsts(alpha_ub[0], alpha, full, "NORM_B32")
-            S.vsts(l_ub[0], S.vadd(S.vmul(S.vld(l_ub[0], "NORM"), alpha, full), S.vld(row_sum_ub[0], "NORM"), full), full, "NORM_B32")
+            # alpha = exp(m_old - m_new); l = l * alpha + blk_sum (all 64 rows at once)
+            alpha = S.vexpdif(S.vld(old_m_ub[0], "NORM"), S.vld(m_ub[0], "NORM"), mask_all)
+            S.vsts(alpha_ub[0], alpha, mask_all, "NORM_B32")
+            S.vsts(l_ub[0], S.vadd(S.vmul(S.vld(l_ub[0], "NORM"), alpha, mask_all), S.vld(row_sum_ub[0], "NORM"), mask_all), mask_all, "NORM_B32")
 
     @T.macro
     def pv(kv, V, P_shared, V_shared, pv_a_l0, pv_b_l0, pv_acc_l0c, O_tmp_ub):
@@ -121,39 +126,39 @@ def flash_attention_fwd(q_len, kv_len, head_dim=128, *, num_blocks=None, num_sta
     def accumulate_output(O_tmp_ub, O_ub, alpha_ub):
         # O = O * alpha + O_partial
         with T.SimdVF():
-            mask = S.pset(32, "PAT_ALL")
+            mask_all = S.pset(32, "PAT_ALL")
             for i in range(ROWS):
                 alpha = S.vld(alpha_ub[i], "BRC_B32")
                 for c in range(0, D, VL):
-                    updated = S.vadd(S.vmul(alpha, S.vld(O_ub[i, c], "NORM"), mask), S.vld(O_tmp_ub[i, c], "NORM"), mask)
-                    S.vsts(O_ub[i, c], updated, mask, "NORM_B32")
+                    updated = S.vadd(S.vmul(alpha, S.vld(O_ub[i, c], "NORM"), mask_all), S.vld(O_tmp_ub[i, c], "NORM"), mask_all)
+                    S.vsts(O_ub[i, c], updated, mask_all, "NORM_B32")
 
     # -- per-M-tile helpers ----------------------------------------------------
 
     @T.macro
     def init_m_l(m_ub, l_ub):
         with T.SimdVF():
-            mask = S.pset(32, "PAT_ALL")
-            S.vsts(l_ub[0], S.vdup(T.float32(0.0), accum, mask), mask, "NORM_B32")
-            S.vsts(m_ub[0], S.vdup(-T.infinity(accum), accum, mask), mask, "NORM_B32")
+            mask_all = S.pset(32, "PAT_ALL")
+            S.vsts(l_ub[0], S.vdup(T.float32(0.0), accum, mask_all), mask_all, "NORM_B32")
+            S.vsts(m_ub[0], S.vdup(-T.infinity(accum), accum, mask_all), mask_all, "NORM_B32")
 
     @T.macro
     def clear_O_ub(O_ub):
         with T.SimdVF():
-            mask = S.pset(32, "PAT_ALL")
-            zero = S.vdup(T.float32(0.0), accum, mask)
+            mask_all = S.pset(32, "PAT_ALL")
+            zero = S.vdup(T.float32(0.0), accum, mask_all)
             for i in range(ROWS):
                 for c in range(0, D, VL):
-                    S.vsts(O_ub[i, c], zero, mask, "NORM_B32")
+                    S.vsts(O_ub[i, c], zero, mask_all, "NORM_B32")
 
     @T.macro
     def finalize(mt, O, O_ub, l_ub):
         with T.SimdVF():
-            mask = S.pset(32, "PAT_ALL")
+            mask_all = S.pset(32, "PAT_ALL")
             for i in range(ROWS):
                 denom = S.vld(l_ub[i], "BRC_B32")
                 for c in range(0, D, VL):
-                    S.vsts(O_ub[i, c], S.vdiv(S.vld(O_ub[i, c], "NORM"), denom, mask), mask, "NORM_B32")
+                    S.vsts(O_ub[i, c], S.vdiv(S.vld(O_ub[i, c], "NORM"), denom, mask_all), mask_all, "NORM_B32")
         T.dual_copy(O_ub[0:ROWS, 0:D], O[mt * BR : (mt + 1) * BR, 0:D])
 
     # -- kernel ------------------------------------------------------------------
